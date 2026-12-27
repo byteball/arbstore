@@ -56,6 +56,10 @@ exports.withdraw_completed = (amount, unit, address) => {
 	return `Sent ${formatAmount(amount)} from your deposit to address ${address}. https://${process.env.testnet ? 'testnet' : ''}explorer.obyte.org/#${unit}`;
 }
 
+exports.wrong_signature = () => {
+	return `The signature of the message is not valid. Please send your address again and sign the message we request.`;
+}
+
 exports.already_announced = () => {
 	return `You have already been announced as arbiter, no need to sign the message again`;
 }
