@@ -39,7 +39,18 @@ const sharp = require('sharp');
 const { mailerliteController } = require('./mailerlite.js');
 
 app.use(mount('/assets/', serve(__dirname + '/assets')));
-const upload = multer();
+const MAX_PHOTO_SIZE_MB = 10;
+const upload = multer({ limits: { fileSize: MAX_PHOTO_SIZE_MB * 1024 * 1024, files: 1 } });
+const uploadPhoto = async (ctx, next) => {
+	try {
+		await upload.single('photo')(ctx, next);
+	}
+	catch (e) {
+		if (e.code !== 'LIMIT_FILE_SIZE')
+			throw e;
+		ctx.body = JSON.stringify({ success: false, error: `Photo is too large, the maximum size is ${MAX_PHOTO_SIZE_MB} MB` });
+	}
+};
 app.use(cors());
 
 
@@ -802,7 +813,7 @@ router.get('/:token', async ctx => {
 		await ctx.render('edit_arbiter', arbiter);
 	}
 });
-router.post('/:token', upload.single('photo'), async ctx => {
+router.post('/:token', uploadPhoto, async ctx => {
 	let token = ctx.params['token'];
 	if (!token)
 		ctx.throw(404);
