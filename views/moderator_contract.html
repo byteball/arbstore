@@ -14,7 +14,7 @@
 
 		<ul>
 			<li>Dispute plaintiff pairing code: <a href="obyte:<%= plaintiff_pairing_code %>"><%= plaintiff_pairing_code %></a><% if (plaintiff_side != winner_side) { %> <span class="uk-label uk-label-default">appellant</span><% } %></li>
-			<li>Defendant pairing code: <a href="obyte:<%= plaintiff_pairing_code %>"><%= peer_pairing_code %></a><% if (plaintiff_side == winner_side) { %> <span class="uk-label uk-label-default">appellant</span><% } %></li>
+			<li>Defendant pairing code: <a href="obyte:<%= peer_pairing_code %>"><%= peer_pairing_code %></a><% if (plaintiff_side == winner_side) { %> <span class="uk-label uk-label-default">appellant</span><% } %></li>
 			<li>Arbiter pairing code: <a href="obyte:<%= arbiter.info.pairing_code %>"><%= arbiter.info.pairing_code %></a></li>
 		</ul>
 

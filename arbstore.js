@@ -35,6 +35,7 @@ const moderatorRouter = new KoaRouter({prefix: '/moderator'});
 const apiRouter = new KoaRouter();
 const walletApiRouter = new KoaRouter({prefix: '/api'});
 const sharp = require('sharp');
+const { default: isEmail } = require('validator/lib/isEmail');
 
 const { mailerliteController } = require('./mailerlite.js');
 
@@ -68,7 +69,8 @@ function sendEmail(email, subject, template_filename, params) {
 	let template = fs.readFileSync(__dirname + '/' + template_filename, 'utf8');
 	_.forOwn(params, function(value, key){
 		const re = new RegExp('\\{\\{' + key + '\\}\\}',"g");
-		template = template.replace(re, value);
+		const escaped_value = _.escape(String(value));
+		template = template.replace(re, () => escaped_value);
 	});
 	const html = template.replace(/\{\{\w*\}\}/g, '');
 	const text = html2text(html);
@@ -83,6 +85,20 @@ function sendEmail(email, subject, template_filename, params) {
 
 function html2text(html) {
 	return html.replace(/<\/p>/g, '\n\n').replace(/<[^>]+>/g, '').replace(/[\t\r]/g, '').replace(/ +/g, ' ').replace(/\n /g, '\n');
+}
+
+// the secret must not contain characters that could break out of a [text](obyte:pairing_code) link in chat
+function parsePairingCode(pairing_code) {
+	if (typeof pairing_code !== 'string' || pairing_code.length > 200)
+		return null;
+	const matches = pairing_code.match(/^([\w\/+]{44})@([\w.:\/-]+)#([^\s()\[\]]+)$/);
+	if (!matches)
+		return null;
+	return { pubkey: matches[1], hub: matches[2], pairing_secret: matches[3] };
+}
+
+function isOptionalStringUpTo(value, max_length) {
+	return value === undefined || value === null || (typeof value === 'string' && value.length <= max_length);
 }
 
 async function getFormattedAmount(amount, asset) {
@@ -175,7 +191,7 @@ function onReady() {
 					let rows = await getProfileHash(address);
 					if (!rows.length)
 						return respond(texts.not_attested());
-					db.query(`SELECT DISTINCT address FROM attested_fields JOIN arbiters USING(address) WHERE field='profile_hash' AND value=? AND arbiters.address!=?`, [rows[0], address], async (rows) => {
+					db.query(`SELECT DISTINCT address FROM attested_fields JOIN arbiters USING(address) WHERE field='profile_hash' AND value IN (?) AND arbiters.address!=?`, [rows.map(row => row.value), address], async (rows) => {
 						if (rows.length > 0)
 							return respond(texts.already_registered_from_different_address());
 						if (current_arbiter) {
@@ -215,11 +231,8 @@ function onReady() {
 				let current_arbiter = await arbiters.getByDeviceAddress(from_address);
 				if (!current_arbiter)
 					return respond(texts.device_address_unknown());
-				var pubkey = matches[1];
-				var hub = matches[2];
-				var pairing_secret = matches[3];
-				if (pubkey.length !== 44)
-					return respond(`Invalid pubkey length`);
+				if (!parsePairingCode(matches[0]))
+					return respond(`Invalid pairing code`);
 				Object.assign(current_arbiter.info, {pairing_code: matches[0]});
 				arbiters.updateInfo(current_arbiter.hash, current_arbiter.info, current_arbiter.visible);
 				postAnnounceUnit(current_arbiter.hash);
@@ -297,6 +310,9 @@ function onReady() {
 				if (!conf.asset || conf.asset === "base" || conf.asset === constants.BLACKBYTES_ASSET)
 					amount *= Math.pow(10, 9);
 				amount *= Math.pow(10, (texts.assetMetadata ? texts.assetMetadata.decimals : 0));
+				amount = Math.round(amount);
+				if (!validationUtils.isPositiveInteger(amount) || amount > Number.MAX_SAFE_INTEGER)
+					return respond(`incorrect amount`);
 				let hash = lines[0];
 				let contract = await contracts.get(hash);
 				if (!contract)
@@ -305,16 +321,13 @@ function onReady() {
 					return respond(`contract is not in dispute`);
 				if (contract.arbiter_address !== current_arbiter.address)
 					return respond(`you are not the arbiter for this contract`);
-				let comment = lines.length > 2 ? lines[2].replace(/(.*)\[.*\]\(.*\)(.*)/g, "$1$2") : "";
+				// strip all links from the comment so that it can't carry e.g. payment requests
+				let comment = lines.length > 2 ? lines[2].replace(/\[[^\]]*\]\([^)]*\)/g, "") : "";
 				// pair with plaintiff and send payment request
-				let matches = contract.plaintiff_pairing_code.match(/^([\w\/+]+)@([\w.:\/-]+)#(.+)$/);
-				if (!matches)
+				const plaintiff_pairing_info = parsePairingCode(contract.plaintiff_pairing_code);
+				if (!plaintiff_pairing_info)
 					return respond(`Invalid pairing code`);
-				var pubkey = matches[1];
-				var hub = matches[2];
-				var pairing_secret = matches[3];
-				if (pubkey.length !== 44)
-					return respond(`Invalid pubkey length`);
+				const { pubkey, hub, pairing_secret } = plaintiff_pairing_info;
 				await contracts.updateField("service_fee", hash, amount);
 				device.addUnconfirmedCorrespondent(pubkey, hub, 'New', function(device_address){
 					last_plaintiff_device_address = device_address;
@@ -539,8 +552,19 @@ eventBus.on('my_transactions_became_stable', async arrUnits => {
 });
 
 // snipe for arbiter contracts and calculate statistics
+// extractions run one at a time so that two units with the same contract hash can't both pass the duplicate check
+let extractionQueue = Promise.resolve();
 function extractContractFromUnit(unit) {
-	return new Promise(async (resolve, reject) => {
+	const result = extractionQueue.then(() => doExtractContractFromUnit(unit));
+	extractionQueue = result.catch(() => {});
+	return result;
+}
+
+// the unit is posted by untrusted users, everything extracted from it must be validated before it reaches the db
+function doExtractContractFromUnit(unit) {
+	return new Promise((resolve, reject) => (async () => {
+		if (!validationUtils.isNonemptyString(unit))
+			return reject("invalid unit");
 		let rows = await db.query(
 			`SELECT unit, payload, unit_authors.address AS shared_address, definition
 			FROM messages
@@ -554,19 +578,21 @@ function extractContractFromUnit(unit) {
 			return reject("more than 1 contract message in the unit, can't process");
 		const row = rows[0];
 		const data = JSON.parse(row.payload);
+		if (!validationUtils.isNonemptyObject(data))
+			return reject("contract data is not an object");
 		let contract_hash = data.contract_text_hash;
-		if (!contract_hash)
-			return reject("no contract hash in the unit");
+		if (!validationUtils.isValidBase64(contract_hash, constants.HASH_LENGTH))
+			return reject("no valid contract hash in the unit");
 		let arbiter_address = data.arbiter;
-		if (!arbiter_address)
-			return reject("no arbiter_address in the unit");
+		if (!validationUtils.isValidAddress(arbiter_address))
+			return reject("no valid arbiter_address in the unit");
 		let arbiter = await arbiters.getByAddress(arbiter_address);
 		if (!arbiter)
 			return reject("arbiter is not known to this arbstore");
 		let definitionObj = JSON.parse(row.definition);
 		let side1_address = _.get(definitionObj, '[1][0][1][0][1]');
 		let side2_address = _.get(definitionObj, '[1][0][1][1][1]');
-		if (!side1_address || !side2_address)
+		if (!validationUtils.isValidAddress(side1_address) || !validationUtils.isValidAddress(side2_address))
 			return reject("can't find side addresses in the unit");
 		let asset = row.definition.match(/"asset":"([^"]+)"/);
 		let amount = _.get(definitionObj, '[1][1][1][1][1].amount');
@@ -582,6 +608,8 @@ function extractContractFromUnit(unit) {
 		}
 		if (asset && asset[1] === "base")
 			asset[1] = null;
+		if (await contracts.get(contract_hash))
+			return reject("contract with this hash is already known");
 		await contracts.insertNew(contract_hash, row.unit, row.shared_address, arbiter, amount, asset ? asset[1] : null, 'active', side1_address, side2_address);
 		if (arbiter.info.email) {
 			const formatted_amount = amount ? await getFormattedAmount(amount, asset[1]) : 'an unknown amount in a private currency';
@@ -598,7 +626,7 @@ function extractContractFromUnit(unit) {
 		else
 			console.log("arbiter email not known");
 		resolve(await contracts.get(contract_hash));
-	});
+	})().catch(reject)); // unexpected errors reject the promise instead of becoming unhandled rejections
 }
 eventBus.on('saved_unit', objJoint => {
 	extractContractFromUnit(objJoint.unit.unit).catch(e => {});
@@ -680,25 +708,42 @@ eventBus.on('mci_became_stable', async mci => {
 const CIPHER_ALGO = 'aes-256-ctr';
 const CIPHER_IV_LENGTH = 16;
 
+const MAC_LENGTH = 32;
+
 function getCipherKey() {
 	return crypto.createHash('sha256').update(conf.WebTokenSalt).digest();
 }
 
+function getMacKey() {
+	return crypto.createHash('sha256').update('mac:' + conf.WebTokenSalt).digest();
+}
+
+function getMac(buf) {
+	return crypto.createHmac('sha256', getMacKey()).update(buf).digest();
+}
+
+// output is iv + ciphertext + mac; the mac makes tokens and cookies unforgeable, CTR alone is malleable
 function encrypt(text) {
 	const iv = crypto.randomBytes(CIPHER_IV_LENGTH);
 	const cipher = crypto.createCipheriv(CIPHER_ALGO, getCipherKey(), iv);
 	const crypted = Buffer.concat([iv, cipher.update(text, 'utf8'), cipher.final()]);
-	return crypted.toString('hex');
+	return Buffer.concat([crypted, getMac(crypted)]).toString('hex');
 }
 
 function decrypt(text) {
 	try {
-		const buf = Buffer.from(text, 'hex');
-		if (buf.length < CIPHER_IV_LENGTH)
+		if (typeof text !== 'string')
 			return "";
-		const iv = buf.slice(0, CIPHER_IV_LENGTH);
+		const buf = Buffer.from(text, 'hex');
+		if (buf.length < CIPHER_IV_LENGTH + MAC_LENGTH)
+			return "";
+		const crypted = buf.slice(0, buf.length - MAC_LENGTH);
+		const mac = buf.slice(buf.length - MAC_LENGTH);
+		if (!crypto.timingSafeEqual(mac, getMac(crypted)))
+			return "";
+		const iv = crypted.slice(0, CIPHER_IV_LENGTH);
 		const decipher = crypto.createDecipheriv(CIPHER_ALGO, getCipherKey(), iv);
-		const dec = Buffer.concat([decipher.update(buf.slice(CIPHER_IV_LENGTH)), decipher.final()]);
+		const dec = Buffer.concat([decipher.update(crypted.slice(CIPHER_IV_LENGTH)), decipher.final()]);
 		return dec.toString('utf8');
 	} catch (e) {
 		return "";
@@ -712,12 +757,17 @@ function encryptWebToken(arbiter_hash){
 function decryptWebToken(token){
 	let hash_hours = decrypt(token);
 	let [hash, hours] = hash_hours.split(':');
-	if (!hash || !hours)
+	if (!hash || !hours || !/^\d+$/.test(hours))
 		return null;
 	let current_hours = Math.floor(Date.now() / 1000 / 60 / 60);
 	if (current_hours - hours > 48)
 		return null;
 	return hash;
+}
+
+// the session cookie holds the encrypted arbiter hash, the bare hash is public and must not be trusted
+function getArbiterHashFromRequest(ctx) {
+	return decryptWebToken(ctx.params['token']) || decrypt(ctx.cookies.get('hash')) || null;
 }
 
 app.use(views(__dirname + '/views', {
@@ -793,14 +843,14 @@ router.get('/:token', async ctx => {
 	let token = ctx.params['token'];
 	if (!token)
 		ctx.throw(404);
-	let hash = decryptWebToken(token) || ctx.cookies.get('hash');
+	let hash = getArbiterHashFromRequest(ctx);
 	if (!hash)
 		ctx.throw(401, `invalid token`);
 	let arbiter = await arbiters.getByHash(hash);
 	if (!arbiter)
 		ctx.throw(404, `hash not found`);
-	
-	ctx.cookies.set('hash', arbiter.hash);
+
+	ctx.cookies.set('hash', encrypt(arbiter.hash));
 
 	arbiter.error = ctx.query.error;
 	arbiter.success = ctx.query.success;
@@ -817,7 +867,7 @@ router.post('/:token', uploadPhoto, async ctx => {
 	let token = ctx.params['token'];
 	if (!token)
 		ctx.throw(404);
-	let hash = decryptWebToken(token) || ctx.cookies.get('hash');
+	let hash = getArbiterHashFromRequest(ctx);
 	if (!hash)
 		ctx.throw(401, `invalid token`);
 	let error;
@@ -827,17 +877,28 @@ router.post('/:token', uploadPhoto, async ctx => {
 		let body = ctx.request.body;
 		if (!body.bio)
 			throw(`Bio is missing`);
+		if (typeof body.bio !== 'string' || body.bio.length > 10000)
+			throw(`Bio is too long, the maximum is 10000 characters`);
+		if (!isOptionalStringUpTo(body.short_bio, 500))
+			throw(`Short bio is too long, the maximum is 500 characters`);
+		if (!isOptionalStringUpTo(body.contact_info, 2000))
+			throw(`Contact info is too long, the maximum is 2000 characters`);
+		if (!isOptionalStringUpTo(body.email, 320) || (body.email && !isEmail(body.email)))
+			throw(`Invalid email`);
 
 		let tags = {};
 		for (let key in body) {
 			let value = body[key];
 			let matches = key.match(/^tag-(\d)$/);
 			let idx = matches ? matches[1] : null;
-			if (idx && value === "on") {
+			let tag = idx ? conf.available_tags[idx|0] : null;
+			if (tag && value === "on") {
 				let price_tag = body[`price-tag-${idx}`];
 				if (!price_tag)
-					throw(`no price for specialization: ${conf.available_tags[idx|0]}`);
-				tags[conf.available_tags[idx|0]] = price_tag;
+					throw(`no price for specialization: ${tag}`);
+				if (typeof price_tag !== 'string' || price_tag.length > 1000)
+					throw(`price for specialization ${tag} is too long, the maximum is 1000 characters`);
+				tags[tag] = price_tag;
 			}
 		}
 		if (Object.keys(tags).length === 0)
@@ -847,13 +908,15 @@ router.post('/:token', uploadPhoto, async ctx => {
 		if (!Array.isArray(body.languages))
 			body.languages = [];
 		body.languages.forEach(l => {
-			if (available_languages[l])
+			if (typeof l === 'string' && Object.prototype.hasOwnProperty.call(available_languages, l) && !languages.includes(l))
 				languages.push(l);
 		});
 		if (languages.length === 0)
 			throw(`Pick at least one language`);
 
 		let current_arbiter = await arbiters.getByHash(hash);
+		if (!current_arbiter)
+			throw(`Arbiter not found`);
 
 		// resize photo
 		if (ctx.request.file) {
@@ -954,8 +1017,8 @@ moderatorRouter.post('/:hash', async ctx => {
 	let arbiter = await arbiters.getByAddress(contract.arbiter_address);
 
 	let action = ctx.query['action'];
-	if (!action)
-		ctx.throw(404, `action not found`);
+	if (action !== 'approve' && action !== 'decline')
+		ctx.throw(400, `action must be approve or decline`);
 	
 	let appellant_device_address;
 	if (contract.plaintiff_side != contract.winner_side) {
@@ -1031,6 +1094,8 @@ walletApiRouter.post('/dispute/new', async ctx => {
 		return ctx.throw(404, `{"error": "not all fields present"}`);
 	if (![request.my_address, request.peer_address].every(validationUtils.isValidAddress))
 		return ctx.throw(404, `{"error": "invalid address"}`);
+	if (![request.my_pairing_code, request.peer_pairing_code].every(parsePairingCode))
+		return ctx.throw(404, `{"error": "invalid pairing code"}`);
 	let contract = await contracts.get(request.contract_hash);
 	if (!contract) { // no sniped contract was created, probably because the arbiter was on another arbstore atm of contract creation
 		contract = await extractContractFromUnit(request.unit).catch((err) => {ctx.throw(404, `{"error": "${err}"}`);});
@@ -1066,8 +1131,13 @@ walletApiRouter.post('/dispute/new', async ctx => {
 	if (!contract.amount && !contract.asset) {
 		if (!request.amount)
 			return ctx.throw(404, `{"error": "contract amount not known"}`);
+		if (!validationUtils.isPositiveInteger(request.amount))
+			return ctx.throw(404, `{"error": "invalid contract amount"}`);
+		const bBaseAsset = request.asset === undefined || request.asset === null || request.asset === "base";
+		if (!bBaseAsset && !validationUtils.isValidBase64(request.asset, constants.HASH_LENGTH))
+			return ctx.throw(404, `{"error": "invalid contract asset"}`);
 		await contracts.updateField("amount", contract.hash, request.amount);
-		await contracts.updateField("asset", contract.hash, request.asset);
+		await contracts.updateField("asset", contract.hash, bBaseAsset ? null : request.asset);
 	} else {
 		request.amount = contract.amount;
 		request.asset = contract.asset;
@@ -1112,14 +1182,15 @@ walletApiRouter.post('/appeal/new', async ctx => {
 	if (request.my_pairing_code !== contract.plaintiff_pairing_code && request.my_pairing_code !== contract.peer_pairing_code)
 		return ctx.throw(404, `{"error": "wrong pairing code"}`);
 
-	var matches = request.my_pairing_code.match(/^([\w\/+]+)@([\w.:\/-]+)#(.+)$/);
-	if (!matches)
+	// only the side that lost the dispute can appeal, the rest of the appeal flow assumes that the appellant is the loser
+	const loser_pairing_code = contract.plaintiff_side !== contract.winner_side ? contract.plaintiff_pairing_code : contract.peer_pairing_code;
+	if (request.my_pairing_code !== loser_pairing_code)
+		return ctx.throw(404, `{"error": "only the side that lost the dispute can appeal"}`);
+
+	const pairing_info = parsePairingCode(request.my_pairing_code);
+	if (!pairing_info)
 		return ctx.throw(404, `{"error": "invalid pairing code"}`);
-	var pubkey = matches[1];
-	var hub = matches[2];
-	var pairing_secret = matches[3];
-	if (pubkey.length !== 44)
-		return ctx.throw(404, `{"error": "invalid pubkey length"}`);
+	const { pubkey, hub, pairing_secret } = pairing_info;
 
 	if (!request.contract.amount || typeof request.contract.me_is_payer === "undefined" || ![request.contract.my_party_name, request.contract.peer_party_name, request.contract.my_address, request.contract.peer_address, request.contract.arbiter_address, request.contract.creation_date].every(validationUtils.isNonemptyString))
 		return ctx.throw(404, `{"error": "not all contract fields present"}`);
@@ -1143,7 +1214,8 @@ walletApiRouter.post('/appeal/new', async ctx => {
 					});
 				},
 				ifError: (err) => {
-					ctx.throw(404, `{"error": "${err}"}`);
+					// the response is already sent by now, throwing here would crash the process
+					console.error(`failed to send pairing message to the appellant of contract ${contract.hash}: ${err}`);
 				}
 			});
 		});
