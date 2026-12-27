@@ -850,7 +850,13 @@ router.post('/:token', upload.single('photo'), async ctx => {
 			if (!fs.existsSync(dir)){
 				fs.mkdirSync(dir);
 			}
-			sharp(ctx.request.file.buffer).resize(200, 200).jpeg({ mozjpeg: true }).toFile(`${dir}/${current_arbiter.hash}.jpeg`);
+			try {
+				await sharp(ctx.request.file.buffer).resize(200, 200).jpeg({ mozjpeg: true }).toFile(`${dir}/${current_arbiter.hash}.jpeg`);
+			}
+			catch (e) {
+				console.error(`failed to process photo of arbiter ${current_arbiter.hash}:`, e);
+				throw(`Photo could not be processed, please upload a JPEG, PNG, WebP or GIF image`);
+			}
 		}
 
 		const info = {
